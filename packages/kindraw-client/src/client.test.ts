@@ -523,3 +523,56 @@ describe("templates + icons", () => {
     expect(calls.length).toBe(2);
   });
 });
+
+// Voice call of 04/12/2026: Hermes sent https://kindraw.dev/doc/<id>, which opens only
+// where the owner is signed in (anonymous GET of the item answers 401 and the app shows
+// the sign-in page). A link for a phone must be a public share link, verified without
+// credentials before anyone says it is ready.
+describe("public share links", () => {
+  beforeEach(() => {
+    calls = [];
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("creates a share link with the Bearer token and returns the /share URL", async () => {
+    mockFetch([{ status: 201, json: { shareLink: { id: "sl-1", token: "tok123" } } }]);
+    const link = await client().createShareLink("doc-1");
+    expect(calls[0].url).toBe("https://api.kindraw.dev/api/items/doc-1/share-links");
+    expect(calls[0].init.method).toBe("POST");
+    expect((calls[0].init.headers as Record<string, string>).Authorization).toBe("Bearer kdr_test");
+    expect(link).toEqual({ shareLinkId: "sl-1", token: "tok123", url: "https://kindraw.dev/share/tok123" });
+  });
+
+  it("verifies the link without credentials, like a phone", async () => {
+    mockFetch([{ status: 200, json: { item: { id: "doc-1", title: "Tendências" } } }]);
+    const check = await client().verifyShareLink("tok123", "doc-1");
+    expect(calls[0].url).toBe("https://api.kindraw.dev/api/public/tok123");
+    expect((calls[0].init.headers as Record<string, string> | undefined)?.Authorization).toBeUndefined();
+    expect(check).toEqual({ ok: true, status: 200, title: "Tendências" });
+  });
+
+  it("rejects a public answer for another item", async () => {
+    mockFetch([{ status: 200, json: { item: { id: "other" } } }]);
+    expect((await client().verifyShareLink("tok123", "doc-1")).ok).toBe(false);
+  });
+
+  it("sharePublicly throws when the link does not open publicly", async () => {
+    mockFetch([
+      { status: 201, json: { shareLink: { id: "sl-1", token: "tok123" } } },
+      { status: 404, json: { error: "not found" } },
+    ]);
+    await expect(client().sharePublicly("doc-1")).rejects.toBeInstanceOf(KindrawApiError);
+  });
+
+  it("sharePublicly returns the verified URL", async () => {
+    mockFetch([
+      { status: 201, json: { shareLink: { id: "sl-1", token: "tok123" } } },
+      { status: 200, json: { item: { id: "doc-1" } } },
+    ]);
+    const link = await client().sharePublicly("doc-1");
+    expect(link.url).toBe("https://kindraw.dev/share/tok123");
+    expect(link.status).toBe(200);
+  });
+});

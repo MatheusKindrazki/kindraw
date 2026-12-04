@@ -60,6 +60,16 @@ const text = (value: string) => ({
   content: [{ type: "text" as const, text: value }],
 });
 
+// Wording for a verified public link: the public URL is the one to send; the owner URL is
+// labelled so a model does not hand it to a phone.
+const publicLinkText = (
+  head: string,
+  ownerUrl: string,
+  link: { url: string; status: number },
+): string =>
+  `${head}\nPublic link (read-only, verified to open without login, HTTP ${link.status}): ${link.url}\nOwner-only link (needs the owner's Kindraw session): ${ownerUrl}`;
+
+
 type SceneElement = {
   id: string;
   type: string;
@@ -494,8 +504,13 @@ const main = async () => {
       description:
         "Create a markdown document in the user's Kindraw workspace. Provide " +
         "the FULL markdown (GFM: headings, lists, tables, code). Returns the " +
-        "doc URL (/doc/<id>). Use this for prose/notes; use kindraw_create_scene " +
-        "for canvas diagrams, or kindraw_create_hybrid for a doc beside a canvas.",
+        "owner-only doc URL (/doc/<id>), which opens only where the owner is " +
+        "signed in. Set share=true when the link goes to a phone, WhatsApp, a " +
+        "voice call or another person: it also returns a public read-only link " +
+        "that was verified to open without login. Never compose or alter a " +
+        "Kindraw URL yourself; use only the URL returned here. Use " +
+        "kindraw_create_scene for canvas diagrams, or kindraw_create_hybrid " +
+        "for a doc beside a canvas.",
       inputSchema: {
         title: z.string().max(500).describe("Title for the new doc"),
         markdown: z
@@ -507,18 +522,61 @@ const main = async () => {
           .max(200)
           .nullish()
           .describe("Optional folder id to place the doc in"),
+        share: z
+          .boolean()
+          .optional()
+          .describe(
+            "Also create a public read-only link, verified to open without login. Use it for any link sent to a phone, WhatsApp or another person.",
+          ),
       },
     },
-    async ({ title, markdown, folderId }) => {
+    async ({ title, markdown, folderId, share }) => {
       try {
         const result = await client.createDoc({
           title,
           content: markdown,
           folderId,
         });
-        return text(`Created doc "${title}".\n${result.url}`);
+        if (!share) {
+          return text(
+            `Created doc "${title}".\n${result.url}\n(Owner-only link: opens only where the owner is signed in. For a phone, WhatsApp or another person use kindraw_share_item.)`,
+          );
+        }
+        try {
+          const link = await client.sharePublicly(result.itemId);
+          return text(publicLinkText(`Created doc "${title}".`, result.url, link));
+        } catch (error) {
+          return {
+            ...text(
+              `Created doc "${title}" (owner-only: ${result.url}), but the public link failed: ${formatError(error)}. Do not send any link for it.`,
+            ),
+            isError: true,
+          };
+        }
       } catch (error) {
         return { ...text(formatError(error)), isError: true };
+      }
+    },
+  );
+
+  server.registerTool(
+    "kindraw_share_item",
+    {
+      description:
+        "Create a public read-only link for an existing doc or drawing and verify that it opens without login (GET /api/public/<token> answers 2xx). Use it before sending a Kindraw link to a phone, WhatsApp, a voice call or another person: /doc/<id> links open only where the owner is signed in. Returns the verified URL; never compose one yourself.",
+      inputSchema: {
+        id: z.string().min(1).max(200).describe("The item id"),
+      },
+    },
+    async ({ id }) => {
+      try {
+        const link = await client.sharePublicly(id);
+        return text(publicLinkText(`Shared item ${id}.`, client.docUrl(id), link));
+      } catch (error) {
+        return {
+          ...text(`${formatError(error)}. No public link: do not send a link for this item.`),
+          isError: true,
+        };
       }
     },
   );

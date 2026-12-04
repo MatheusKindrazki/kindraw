@@ -139,6 +139,9 @@ export class KindrawClient {
   hybridUrl(id: string): string {
     return `${this.appOrigin}/hybrid/${encodeURIComponent(id)}`;
   }
+  shareUrl(token: string): string {
+    return `${this.appOrigin}/share/${encodeURIComponent(token)}`;
+  }
 
   // Shared non-OK handler for request<T> and requestText: parse a JSON {error}
   // body for a human detail, append the 401 login hint, and throw a typed
@@ -352,6 +355,69 @@ export class KindrawClient {
       `/v1/api/items/${encodeURIComponent(itemId)}/content`,
       { content },
     );
+  }
+
+  // A /doc/<id> (or /draw/<id>) URL only opens for the signed-in owner: anyone else,
+  // including the owner on a phone browser without a session, lands on the sign-in page.
+  // A link meant for a phone, WhatsApp or another person must be a public read-only
+  // share link. Creates one (POST /api/items/:id/share-links, Bearer) and returns its
+  // /share/<token> URL.
+  async createShareLink(
+    itemId: string,
+  ): Promise<{ shareLinkId: string; token: string; url: string }> {
+    const { shareLink } = await this.request<{
+      shareLink: { id: string; token: string };
+    }>("POST", `/api/items/${encodeURIComponent(itemId)}/share-links`);
+    if (!shareLink?.token) {
+      throw new KindrawApiError(502, "share link response without a token");
+    }
+    return {
+      shareLinkId: shareLink.id,
+      token: shareLink.token,
+      url: this.shareUrl(shareLink.token),
+    };
+  }
+
+  // Prove that a share link opens WITHOUT credentials, exactly as a phone would: GET
+  // /api/public/:token with no Authorization header must answer 2xx for this item.
+  async verifyShareLink(
+    token: string,
+    itemId?: string,
+  ): Promise<{ ok: boolean; status: number; title?: string }> {
+    const response = await fetch(
+      `${this.baseUrl}/api/public/${encodeURIComponent(token)}`,
+      { method: "GET" },
+    );
+    if (!response.ok) {
+      return { ok: false, status: response.status };
+    }
+    try {
+      const body = (await response.json()) as {
+        item?: { id?: string; title?: string };
+      };
+      if (itemId && body?.item?.id !== itemId) {
+        return { ok: false, status: response.status };
+      }
+      return { ok: true, status: response.status, title: body?.item?.title };
+    } catch {
+      return { ok: false, status: response.status };
+    }
+  }
+
+  // Create a share link and verify it publicly in one step. Throws when the public
+  // check fails, so a caller never reports a link that does not open.
+  async sharePublicly(
+    itemId: string,
+  ): Promise<{ url: string; token: string; shareLinkId: string; status: number }> {
+    const link = await this.createShareLink(itemId);
+    const check = await this.verifyShareLink(link.token, itemId);
+    if (!check.ok) {
+      throw new KindrawApiError(
+        check.status || 502,
+        `share link did not open publicly (HTTP ${check.status})`,
+      );
+    }
+    return { ...link, status: check.status };
   }
 
   deleteItem(itemId: string): Promise<void> {
