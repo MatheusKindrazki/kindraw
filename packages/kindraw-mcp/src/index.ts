@@ -12,6 +12,14 @@ import {
 import { parseHybridMarkdownSections } from "@kindraw/client/sections";
 import { z } from "zod";
 
+import {
+  DEFAULT_SHARE_DAYS,
+  fileLedger,
+  shareItem,
+  sweepExpired,
+  unshareItem,
+} from "./share";
+
 // Resolve the token from env, falling back to the CLI's saved config so a user
 // who ran `kindraw login` doesn't have to re-paste a token for the MCP server.
 const resolveCredentials = (): {
@@ -60,14 +68,6 @@ const text = (value: string) => ({
   content: [{ type: "text" as const, text: value }],
 });
 
-// Wording for a verified public link: the public URL is the one to send; the owner URL is
-// labelled so a model does not hand it to a phone.
-const publicLinkText = (
-  head: string,
-  ownerUrl: string,
-  link: { url: string; status: number },
-): string =>
-  `${head}\nPublic link (read-only, verified to open without login, HTTP ${link.status}): ${link.url}\nOwner-only link (needs the owner's Kindraw session): ${ownerUrl}`;
 
 
 type SceneElement = {
@@ -169,6 +169,14 @@ const summarizeScene = (content: string, detail: "summary" | "full") => {
 const main = async () => {
   const { token, baseUrl, appOrigin } = resolveCredentials();
   const client = new KindrawClient({ token, baseUrl, appOrigin });
+  const ledger = fileLedger();
+  if (process.argv.includes("--expire-shares")) {
+    const revoked = await sweepExpired(client, ledger);
+    // eslint-disable-next-line no-console
+    console.log(`kindraw-mcp: revoked ${revoked.length} expired share link(s)`);
+    return;
+  }
+  void sweepExpired(client, ledger).catch(() => undefined);
 
   const server = new McpServer({
     name: "kindraw",
@@ -528,9 +536,18 @@ const main = async () => {
           .describe(
             "Also create a public read-only link, verified to open without login. Use it for any link sent to a phone, WhatsApp or another person.",
           ),
+        expiresInDays: z
+          .number()
+          .int()
+          .min(0)
+          .max(3650)
+          .optional()
+          .describe(
+            `Days until the public link is revoked (default ${DEFAULT_SHARE_DAYS}; 0 = never, only when the owner asks).`,
+          ),
       },
     },
-    async ({ title, markdown, folderId, share }) => {
+    async ({ title, markdown, folderId, share, expiresInDays }) => {
       try {
         const result = await client.createDoc({
           title,
@@ -542,17 +559,19 @@ const main = async () => {
             `Created doc "${title}".\n${result.url}\n(Owner-only link: opens only where the owner is signed in. For a phone, WhatsApp or another person use kindraw_share_item.)`,
           );
         }
-        try {
-          const link = await client.sharePublicly(result.itemId);
-          return text(publicLinkText(`Created doc "${title}".`, result.url, link));
-        } catch (error) {
+        const shared = await shareItem(client, ledger, result.itemId, {
+          expiresInDays,
+          head: `Created doc "${title}".`,
+        });
+        if (!shared.ok) {
           return {
             ...text(
-              `Created doc "${title}" (owner-only: ${result.url}), but the public link failed: ${formatError(error)}. Do not send any link for it.`,
+              `Created doc "${title}" (owner-only: ${result.url}), but the public link failed: ${shared.text}`,
             ),
             isError: true,
           };
         }
+        return text(shared.text);
       } catch (error) {
         return { ...text(formatError(error)), isError: true };
       }
@@ -563,21 +582,37 @@ const main = async () => {
     "kindraw_share_item",
     {
       description:
-        "Create a public read-only link for an existing doc or drawing and verify that it opens without login (GET /api/public/<token> answers 2xx). Use it before sending a Kindraw link to a phone, WhatsApp, a voice call or another person: /doc/<id> links open only where the owner is signed in. Returns the verified URL; never compose one yourself.",
+        "Create (or reuse) a public read-only link for an existing doc or drawing and verify that it opens without login. Use it before sending a Kindraw link to a phone, WhatsApp, a voice call or another person: /doc and /draw links open only where the owner is signed in. Links expire after " +
+        `${DEFAULT_SHARE_DAYS} days by default. An item with a live-edit link is left unchanged and gets no read link. Returns the verified URL; never compose one yourself.`,
+      inputSchema: {
+        id: z.string().min(1).max(200).describe("The item id"),
+        expiresInDays: z
+          .number()
+          .int()
+          .min(0)
+          .max(3650)
+          .optional()
+          .describe(`Days until the link is revoked (default ${DEFAULT_SHARE_DAYS}; 0 = never, only when the owner asks).`),
+      },
+    },
+    async ({ id, expiresInDays }) => {
+      const shared = await shareItem(client, ledger, id, { expiresInDays });
+      return shared.ok ? text(shared.text) : { ...text(shared.text), isError: true };
+    },
+  );
+
+  server.registerTool(
+    "kindraw_unshare_item",
+    {
+      description:
+        "Revoke the public read-only link(s) of an item so the /share URL stops opening. Live-edit links are left unchanged.",
       inputSchema: {
         id: z.string().min(1).max(200).describe("The item id"),
       },
     },
     async ({ id }) => {
-      try {
-        const link = await client.sharePublicly(id);
-        return text(publicLinkText(`Shared item ${id}.`, client.docUrl(id), link));
-      } catch (error) {
-        return {
-          ...text(`${formatError(error)}. No public link: do not send a link for this item.`),
-          isError: true,
-        };
-      }
+      const result = await unshareItem(client, ledger, id);
+      return result.ok ? text(result.text) : { ...text(result.text), isError: true };
     },
   );
 

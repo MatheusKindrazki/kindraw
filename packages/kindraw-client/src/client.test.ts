@@ -558,21 +558,57 @@ describe("public share links", () => {
     expect((await client().verifyShareLink("tok123", "doc-1")).ok).toBe(false);
   });
 
-  it("sharePublicly throws when the link does not open publicly", async () => {
+  const item = (shareLinks: unknown[] = [], kind = "doc") => ({ status: 200, json: { item: { kind, shareLinks } } });
+
+  it("sharePublicly creates, verifies and returns the owner URL by kind", async () => {
     mockFetch([
+      item([], "drawing"),
       { status: 201, json: { shareLink: { id: "sl-1", token: "tok123" } } },
-      { status: 404, json: { error: "not found" } },
+      { status: 200, json: { item: { id: "d-1" } } },
     ]);
-    await expect(client().sharePublicly("doc-1")).rejects.toBeInstanceOf(KindrawApiError);
+    const link = await client().sharePublicly("d-1");
+    expect(calls[0].url).toBe("https://api.kindraw.dev/api/items/d-1");
+    expect(link.url).toBe("https://kindraw.dev/share/tok123");
+    expect(link.ownerUrl).toBe("https://kindraw.dev/draw/d-1");
+    expect(link.created).toBe(true);
   });
 
-  it("sharePublicly returns the verified URL", async () => {
+  it("never downgrades an existing live-edit link", async () => {
+    mockFetch([item([{ id: "sl-e", token: "edit", access: "live-edit", revokedAt: null }])]);
+    await expect(client().sharePublicly("doc-1")).rejects.toMatchObject({ status: 409 });
+    expect(calls).toHaveLength(1);
+    expect(calls.some((c) => c.init.method === "POST")).toBe(false);
+  });
+
+  it("reuses an active read link without POSTing", async () => {
     mockFetch([
-      { status: 201, json: { shareLink: { id: "sl-1", token: "tok123" } } },
+      item([{ id: "sl-r", token: "read1", access: "read", revokedAt: null }]),
       { status: 200, json: { item: { id: "doc-1" } } },
     ]);
     const link = await client().sharePublicly("doc-1");
-    expect(link.url).toBe("https://kindraw.dev/share/tok123");
-    expect(link.status).toBe(200);
+    expect(link).toMatchObject({ token: "read1", created: false, url: "https://kindraw.dev/share/read1" });
+    expect(calls.some((c) => c.init.method === "POST")).toBe(false);
+  });
+
+  it("revokes the link it created when the public check fails", async () => {
+    mockFetch([
+      item(),
+      { status: 201, json: { shareLink: { id: "sl-1", token: "tok123" } } },
+      { status: 404, json: { error: "not found" } },
+      { status: 204 },
+    ]);
+    await expect(client().sharePublicly("doc-1")).rejects.toBeInstanceOf(KindrawApiError);
+    expect(calls[3].url).toBe("https://api.kindraw.dev/api/share-links/sl-1");
+    expect(calls[3].init.method).toBe("DELETE");
+  });
+
+  it("treats a stalled public check as not ok, with a timeout signal", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      calls.push({ url: _url, init });
+      throw new DOMException("timed out", "TimeoutError");
+    }));
+    const check = await client().verifyShareLink("tok123", "doc-1");
+    expect(check).toEqual({ ok: false, status: 0 });
+    expect(calls[0].init.signal).toBeDefined();
   });
 });
