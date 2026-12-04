@@ -12,6 +12,14 @@ import {
 import { parseHybridMarkdownSections } from "@kindraw/client/sections";
 import { z } from "zod";
 
+import {
+  DEFAULT_SHARE_DAYS,
+  fileLedger,
+  shareItem,
+  sweepExpired,
+  unshareItem,
+} from "./share";
+
 // Resolve the token from env, falling back to the CLI's saved config so a user
 // who ran `kindraw login` doesn't have to re-paste a token for the MCP server.
 const resolveCredentials = (): {
@@ -59,6 +67,8 @@ const formatError = (error: unknown): string => {
 const text = (value: string) => ({
   content: [{ type: "text" as const, text: value }],
 });
+
+
 
 type SceneElement = {
   id: string;
@@ -159,6 +169,14 @@ const summarizeScene = (content: string, detail: "summary" | "full") => {
 const main = async () => {
   const { token, baseUrl, appOrigin } = resolveCredentials();
   const client = new KindrawClient({ token, baseUrl, appOrigin });
+  const ledger = fileLedger();
+  if (process.argv.includes("--expire-shares")) {
+    const revoked = await sweepExpired(client, ledger);
+    // eslint-disable-next-line no-console
+    console.log(`kindraw-mcp: revoked ${revoked.length} expired share link(s)`);
+    return;
+  }
+  void sweepExpired(client, ledger).catch(() => undefined);
 
   const server = new McpServer({
     name: "kindraw",
@@ -494,8 +512,13 @@ const main = async () => {
       description:
         "Create a markdown document in the user's Kindraw workspace. Provide " +
         "the FULL markdown (GFM: headings, lists, tables, code). Returns the " +
-        "doc URL (/doc/<id>). Use this for prose/notes; use kindraw_create_scene " +
-        "for canvas diagrams, or kindraw_create_hybrid for a doc beside a canvas.",
+        "owner-only doc URL (/doc/<id>), which opens only where the owner is " +
+        "signed in. Set share=true when the link goes to a phone, WhatsApp, a " +
+        "voice call or another person: it also returns a public read-only link " +
+        "that was verified to open without login. Never compose or alter a " +
+        "Kindraw URL yourself; use only the URL returned here. Use " +
+        "kindraw_create_scene for canvas diagrams, or kindraw_create_hybrid " +
+        "for a doc beside a canvas.",
       inputSchema: {
         title: z.string().max(500).describe("Title for the new doc"),
         markdown: z
@@ -507,19 +530,89 @@ const main = async () => {
           .max(200)
           .nullish()
           .describe("Optional folder id to place the doc in"),
+        share: z
+          .boolean()
+          .optional()
+          .describe(
+            "Also create a public read-only link, verified to open without login. Use it for any link sent to a phone, WhatsApp or another person.",
+          ),
+        expiresInDays: z
+          .number()
+          .int()
+          .min(0)
+          .max(3650)
+          .optional()
+          .describe(
+            `Days until the public link is revoked (default ${DEFAULT_SHARE_DAYS}; 0 = never, only when the owner asks).`,
+          ),
       },
     },
-    async ({ title, markdown, folderId }) => {
+    async ({ title, markdown, folderId, share, expiresInDays }) => {
       try {
         const result = await client.createDoc({
           title,
           content: markdown,
           folderId,
         });
-        return text(`Created doc "${title}".\n${result.url}`);
+        if (!share) {
+          return text(
+            `Created doc "${title}".\n${result.url}\n(Owner-only link: opens only where the owner is signed in. For a phone, WhatsApp or another person use kindraw_share_item.)`,
+          );
+        }
+        const shared = await shareItem(client, ledger, result.itemId, {
+          expiresInDays,
+          head: `Created doc "${title}".`,
+        });
+        if (!shared.ok) {
+          return {
+            ...text(
+              `Created doc "${title}" (owner-only: ${result.url}), but the public link failed: ${shared.text}`,
+            ),
+            isError: true,
+          };
+        }
+        return text(shared.text);
       } catch (error) {
         return { ...text(formatError(error)), isError: true };
       }
+    },
+  );
+
+  server.registerTool(
+    "kindraw_share_item",
+    {
+      description:
+        "Create (or reuse) a public read-only link for an existing doc or drawing and verify that it opens without login. Use it before sending a Kindraw link to a phone, WhatsApp, a voice call or another person: /doc and /draw links open only where the owner is signed in. Links expire after " +
+        `${DEFAULT_SHARE_DAYS} days by default. An item with a live-edit link is left unchanged and gets no read link. Returns the verified URL; never compose one yourself.`,
+      inputSchema: {
+        id: z.string().min(1).max(200).describe("The item id"),
+        expiresInDays: z
+          .number()
+          .int()
+          .min(0)
+          .max(3650)
+          .optional()
+          .describe(`Days until the link is revoked (default ${DEFAULT_SHARE_DAYS}; 0 = never, only when the owner asks).`),
+      },
+    },
+    async ({ id, expiresInDays }) => {
+      const shared = await shareItem(client, ledger, id, { expiresInDays });
+      return shared.ok ? text(shared.text) : { ...text(shared.text), isError: true };
+    },
+  );
+
+  server.registerTool(
+    "kindraw_unshare_item",
+    {
+      description:
+        "Revoke the public read-only link(s) of an item so the /share URL stops opening. Live-edit links are left unchanged.",
+      inputSchema: {
+        id: z.string().min(1).max(200).describe("The item id"),
+      },
+    },
+    async ({ id }) => {
+      const result = await unshareItem(client, ledger, id);
+      return result.ok ? text(result.text) : { ...text(result.text), isError: true };
     },
   );
 

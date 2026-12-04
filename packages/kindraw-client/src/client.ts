@@ -3,6 +3,13 @@
 
 export const DEFAULT_API_BASE_URL = "https://api.kindraw.dev";
 
+// A stalled API must not hang a caller (a voice turn waits on these calls).
+export const REQUEST_TIMEOUT_MS = 8_000;
+const timeoutSignal = (): AbortSignal | undefined =>
+  typeof AbortSignal !== "undefined" && "timeout" in AbortSignal
+    ? AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+    : undefined;
+
 export type KindrawItemSummary = {
   id: string;
   // The tree/list endpoints also return hybrids (kind:"hybrid", id = hybridId).
@@ -139,6 +146,9 @@ export class KindrawClient {
   hybridUrl(id: string): string {
     return `${this.appOrigin}/hybrid/${encodeURIComponent(id)}`;
   }
+  shareUrl(token: string): string {
+    return `${this.appOrigin}/share/${encodeURIComponent(token)}`;
+  }
 
   // Shared non-OK handler for request<T> and requestText: parse a JSON {error}
   // body for a human detail, append the 401 login hint, and throw a typed
@@ -174,6 +184,7 @@ export class KindrawClient {
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: timeoutSignal(),
     });
 
     await this.assertOk(response);
@@ -193,6 +204,7 @@ export class KindrawClient {
     const response = await fetch(`${this.baseUrl}${path}`, {
       method,
       headers: { Authorization: `Bearer ${this.token}` },
+      signal: timeoutSignal(),
     });
 
     await this.assertOk(response);
@@ -352,6 +364,143 @@ export class KindrawClient {
       `/v1/api/items/${encodeURIComponent(itemId)}/content`,
       { content },
     );
+  }
+
+  // A /doc/<id> (or /draw/<id>) URL only opens for the signed-in owner: anyone else,
+  // including the owner on a phone browser without a session, lands on the sign-in page.
+  // A link meant for a phone, WhatsApp or another person must be a public read-only
+  // share link.
+
+  // The owner-only URL for an item, by kind (a drawing under /doc/ would open the
+  // markdown editor on canvas JSON).
+  ownerUrl(id: string, kind: string): string {
+    return kind === "drawing" ? this.drawUrl(id) : this.docUrl(id);
+  }
+
+  // Kind and share links of one item (GET /api/items/:id, Bearer).
+  async inspectItem(itemId: string): Promise<{
+    kind: string;
+    shareLinks: Array<{ id: string; token: string; access: string; revokedAt: string | null }>;
+  }> {
+    const { item } = await this.request<{
+      item: {
+        kind: string;
+        shareLinks?: Array<{ id: string; token: string; access?: string; revokedAt: string | null }>;
+      };
+    }>("GET", `/api/items/${encodeURIComponent(itemId)}`);
+    return {
+      kind: item.kind,
+      shareLinks: (item.shareLinks || []).map((link) => ({
+        id: link.id,
+        token: link.token,
+        access: link.access === "live-edit" ? "live-edit" : "read",
+        revokedAt: link.revokedAt ?? null,
+      })),
+    };
+  }
+
+  // POST /api/items/:id/share-links. NOTE: the server keeps ONE active link per item and
+  // sets its access to the request ("read"), so never call this when the item already has
+  // a live-edit link: use sharePublicly, which refuses that case.
+  async createShareLink(
+    itemId: string,
+  ): Promise<{ shareLinkId: string; token: string; url: string }> {
+    const { shareLink } = await this.request<{
+      shareLink: { id: string; token: string };
+    }>("POST", `/api/items/${encodeURIComponent(itemId)}/share-links`);
+    if (!shareLink?.token) {
+      throw new KindrawApiError(502, "share link response without a token");
+    }
+    return {
+      shareLinkId: shareLink.id,
+      token: shareLink.token,
+      url: this.shareUrl(shareLink.token),
+    };
+  }
+
+  revokeShareLink(shareLinkId: string): Promise<void> {
+    return this.request<void>(
+      "DELETE",
+      `/api/share-links/${encodeURIComponent(shareLinkId)}`,
+    );
+  }
+
+  // Prove that a share link opens WITHOUT credentials, exactly as a phone would: GET
+  // /api/public/:token with no Authorization header must answer 2xx for this item. A
+  // timeout or network error is "not ok".
+  async verifyShareLink(
+    token: string,
+    itemId?: string,
+  ): Promise<{ ok: boolean; status: number; title?: string }> {
+    let response: Response;
+    try {
+      response = await fetch(
+        `${this.baseUrl}/api/public/${encodeURIComponent(token)}`,
+        { method: "GET", signal: timeoutSignal() },
+      );
+    } catch {
+      return { ok: false, status: 0 };
+    }
+    if (!response.ok) {
+      return { ok: false, status: response.status };
+    }
+    try {
+      const body = (await response.json()) as {
+        item?: { id?: string; title?: string };
+      };
+      if (itemId && body?.item?.id !== itemId) {
+        return { ok: false, status: response.status };
+      }
+      return { ok: true, status: response.status, title: body?.item?.title };
+    } catch {
+      return { ok: false, status: response.status };
+    }
+  }
+
+  // A verified public read-only link for an item.
+  // - An active live-edit link is never touched (the server would downgrade it to read
+  //   and lock its editors out): refuse with 409.
+  // - An active read link is reused (created=false).
+  // - Otherwise a link is created; if the public check then fails, it is revoked (best
+  //   effort) so no unannounced public token is left on the item.
+  async sharePublicly(itemId: string): Promise<{
+    url: string;
+    ownerUrl: string;
+    kind: string;
+    token: string;
+    shareLinkId: string;
+    status: number;
+    created: boolean;
+  }> {
+    const { kind, shareLinks } = await this.inspectItem(itemId);
+    const active = shareLinks.filter((link) => !link.revokedAt);
+    if (active.some((link) => link.access === "live-edit")) {
+      throw new KindrawApiError(
+        409,
+        "item already has a live-edit share link; it was left unchanged and no read-only link was made (the server keeps one link per item)",
+      );
+    }
+    const existing = active[0];
+    const link = existing
+      ? { shareLinkId: existing.id, token: existing.token, url: this.shareUrl(existing.token) }
+      : await this.createShareLink(itemId);
+    const check = await this.verifyShareLink(link.token, itemId);
+    if (!check.ok) {
+      if (!existing) {
+        await this.revokeShareLink(link.shareLinkId).catch(() => undefined);
+      }
+      throw new KindrawApiError(
+        check.status || 504,
+        `share link did not open publicly (HTTP ${check.status || "timeout"})`,
+      );
+    }
+    return {
+      ...link,
+      ownerUrl: this.ownerUrl(itemId, kind),
+      kind,
+      status: check.status,
+      created: !existing,
+    };
   }
 
   deleteItem(itemId: string): Promise<void> {
